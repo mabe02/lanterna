@@ -35,6 +35,7 @@ import java.awt.*;
 import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.event.*;
+import java.awt.geom.AffineTransform;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.StringReader;
@@ -87,6 +88,10 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
 
     // Used as a middle-ground when copying large segments when scrolling
     private BufferedImage copybuffer;
+
+    // Density used to render the current back buffer, in device pixels per logical pixel
+    private double backbufferScaleX = 1.0;
+    private double backbufferScaleY = 1.0;
 
     /**
      * Creates a new GraphicalTerminalImplementation component using custom settings and a custom scroll controller. The
@@ -171,6 +176,12 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
      * @return Width of the terminal component, in pixels
      */
     abstract int getWidth();
+
+    /**
+     * Returns the transform from logical component coordinates to device pixels.
+     * @return Device transform, or an identity transform when unavailable
+     */
+    abstract AffineTransform getDeviceTransform();
 
     /**
      * Returning the AWT font to use for the specific character. This might not always be the same, in case a we are
@@ -259,14 +270,19 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
     synchronized void paintComponent(Graphics componentGraphics) {
         int width = getWidth();
         int height = getHeight();
+        double[] deviceScale = getDeviceScale();
+        boolean densityChanged = backbuffer != null &&
+                (Double.compare(backbufferScaleX, deviceScale[0]) != 0 ||
+                        Double.compare(backbufferScaleY, deviceScale[1]) != 0);
 
         this.scrollController.updateModel(
                 virtualTerminal.getBufferLineCount() * getFontHeight(),
                 height);
 
         boolean needToUpdateBackBuffer =
-                // User has used the scrollbar, we need to update the back buffer to reflect this
-                lastBufferUpdateScrollPosition != scrollController.getScrollingOffset() ||
+                densityChanged ||
+                        // User has used the scrollbar, we need to update the back buffer to reflect this
+                        lastBufferUpdateScrollPosition != scrollController.getScrollingOffset() ||
                         // There is blinking text to update
                         hasBlinkingText ||
                         // We simply have a hint that we should update everything
@@ -292,19 +308,7 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
         if(clipBounds == null) {
             clipBounds = new Rectangle(0, 0, getWidth(), getHeight());
         }
-        componentGraphics.drawImage(
-                backbuffer,
-                // Destination coordinates
-                clipBounds.x,
-                clipBounds.y,
-                clipBounds.width,
-                clipBounds.height,
-                // Source coordinates
-                clipBounds.x,
-                clipBounds.y,
-                clipBounds.width,
-                clipBounds.height,
-                null);
+        drawBackBuffer(componentGraphics, clipBounds);
 
         // Take care of the left-over area at the bottom and right of the component where no character can fit
         //int leftoverHeight = getHeight() % getFontHeight();
@@ -321,6 +325,35 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
         notifyAll();
     }
 
+    private void drawBackBuffer(Graphics componentGraphics, Rectangle clipBounds) {
+        if(componentGraphics instanceof Graphics2D &&
+                (Double.compare(backbufferScaleX, 1.0) != 0 || Double.compare(backbufferScaleY, 1.0) != 0)) {
+            Graphics2D graphics = (Graphics2D)componentGraphics.create();
+            try {
+                graphics.scale(1.0 / backbufferScaleX, 1.0 / backbufferScaleY);
+                graphics.drawImage(backbuffer, 0, 0, null);
+            }
+            finally {
+                graphics.dispose();
+            }
+        }
+        else {
+            componentGraphics.drawImage(
+                    backbuffer,
+                    // Destination coordinates
+                    clipBounds.x,
+                    clipBounds.y,
+                    clipBounds.width,
+                    clipBounds.height,
+                    // Source coordinates
+                    clipBounds.x,
+                    clipBounds.y,
+                    clipBounds.width,
+                    clipBounds.height,
+                    null);
+        }
+    }
+
     private synchronized void updateBackBuffer(final int scrollOffsetFromTopInPixels) {
         //long startTime = System.currentTimeMillis();
         final int fontWidth = getFontWidth();
@@ -335,6 +368,8 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
 
         //Setup the graphics object
         ensureGraphicBufferHasRightSize();
+        final int deviceWidth = backbuffer.getWidth();
+        final int deviceHeight = backbuffer.getHeight();
         final Graphics2D backbufferGraphics = backbuffer.createGraphics();
 
         if(isTextAntiAliased()) {
@@ -349,11 +384,20 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
         if(lastBufferUpdateScrollPosition < scrollOffsetFromTopInPixels) {
             int gap = scrollOffsetFromTopInPixels - lastBufferUpdateScrollPosition;
             if(gap / fontHeight < viewportSize.getRows()) {
-                Graphics2D graphics = copybuffer.createGraphics();
-                graphics.setClip(0, 0, getWidth(), getHeight() - gap);
-                graphics.drawImage(backbuffer, 0, -gap, null);
-                graphics.dispose();
-                backbufferGraphics.drawImage(copybuffer, 0, 0, getWidth(), getHeight(), 0, 0, getWidth(), getHeight(), null);
+                int deviceGap = (int)Math.round(gap * backbufferScaleY);
+                int copyHeight = Math.max(0, deviceHeight - deviceGap);
+                if(copyHeight > 0) {
+                    Graphics2D graphics = copybuffer.createGraphics();
+                    graphics.drawImage(backbuffer,
+                            0, 0, deviceWidth, copyHeight,
+                            0, deviceGap, deviceWidth, deviceGap + copyHeight,
+                            null);
+                    graphics.dispose();
+                    backbufferGraphics.drawImage(copybuffer,
+                            0, 0, deviceWidth, copyHeight,
+                            0, 0, deviceWidth, copyHeight,
+                            null);
+                }
                 if(!dirtyCellsLookupTable.isAllDirty()) {
                     //Mark bottom rows as dirty so they are repainted
                     int previousLastVisibleRowIndex = (lastBufferUpdateScrollPosition + getHeight()) / fontHeight;
@@ -369,11 +413,20 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
         else if(lastBufferUpdateScrollPosition > scrollOffsetFromTopInPixels) {
             int gap = lastBufferUpdateScrollPosition - scrollOffsetFromTopInPixels;
             if(gap / fontHeight < viewportSize.getRows()) {
-                Graphics2D graphics = copybuffer.createGraphics();
-                graphics.setClip(0, 0, getWidth(), getHeight() - gap);
-                graphics.drawImage(backbuffer, 0, 0, null);
-                graphics.dispose();
-                backbufferGraphics.drawImage(copybuffer, 0, gap, getWidth(), getHeight(), 0, 0, getWidth(), getHeight() - gap, null);
+                int deviceGap = (int)Math.round(gap * backbufferScaleY);
+                int copyHeight = Math.max(0, deviceHeight - deviceGap);
+                if(copyHeight > 0) {
+                    Graphics2D graphics = copybuffer.createGraphics();
+                    graphics.drawImage(backbuffer,
+                            0, deviceGap, deviceWidth, deviceGap + copyHeight,
+                            0, 0, deviceWidth, copyHeight,
+                            null);
+                    graphics.dispose();
+                    backbufferGraphics.drawImage(copybuffer,
+                            0, deviceGap, deviceWidth, deviceGap + copyHeight,
+                            0, deviceGap, deviceWidth, deviceGap + copyHeight,
+                            null);
+                }
                 if(!dirtyCellsLookupTable.isAllDirty()) {
                     //Mark top rows as dirty so they are repainted
                     int previousFirstVisibleRowIndex = lastBufferUpdateScrollPosition / fontHeight;
@@ -407,6 +460,9 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
                 }
             }
         }
+
+        // Character coordinates and font metrics remain logical; only the rasterization is device-scaled.
+        backbufferGraphics.scale(backbufferScaleX, backbufferScaleY);
 
         virtualTerminal.forEachLine(firstVisibleRowIndex, lastVisibleRowIndex, (rowNumber, bufferLine) -> {
             for(int column = 0; column < viewportSize.getColumns(); column++) {
@@ -494,30 +550,53 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
         }
     }
 
-    private void ensureGraphicBufferHasRightSize() {
-        if(backbuffer == null) {
-            backbuffer = new BufferedImage(getWidth() * 2, getHeight() * 2, BufferedImage.TYPE_INT_RGB);
-            copybuffer = new BufferedImage(getWidth() * 2, getHeight() * 2, BufferedImage.TYPE_INT_RGB);
+    private double[] getDeviceScale() {
+        AffineTransform transform = getDeviceTransform();
+        double scaleX = transform == null ? 1.0 : transform.getScaleX();
+        double scaleY = transform == null ? 1.0 : transform.getScaleY();
+        return new double[] { validScale(scaleX), validScale(scaleY) };
+    }
 
-            // We only need to set the content of the backbuffer during initialization time
-            Graphics2D graphics = backbuffer.createGraphics();
-            graphics.setColor(colorConfiguration.toAWTColor(TextColor.ANSI.DEFAULT, false, false));
-            graphics.fillRect(0, 0, getWidth() * 2, getHeight() * 2);
-            graphics.dispose();
-        }
-        if(backbuffer.getWidth() < getWidth() || backbuffer.getWidth() > getWidth() * 4 ||
-                backbuffer.getHeight() < getHeight() || backbuffer.getHeight() > getHeight() * 4) {
+    private static double validScale(double scale) {
+        return Double.isNaN(scale) || Double.isInfinite(scale) || scale <= 0.0 ? 1.0 : scale;
+    }
 
-            BufferedImage newBackbuffer = new BufferedImage(Math.max(getWidth(), 1) * 2, Math.max(getHeight(), 1) * 2, BufferedImage.TYPE_INT_RGB);
+    private static int toDeviceSize(int logicalSize, double scale) {
+        return Math.max(1, (int)Math.ceil(logicalSize * scale));
+    }
+
+    private boolean ensureGraphicBufferHasRightSize() {
+        double[] scale = getDeviceScale();
+        double scaleX = scale[0];
+        double scaleY = scale[1];
+        int deviceWidth = toDeviceSize(getWidth(), scaleX);
+        int deviceHeight = toDeviceSize(getHeight(), scaleY);
+        boolean densityChanged = backbuffer != null &&
+                (Double.compare(backbufferScaleX, scaleX) != 0 || Double.compare(backbufferScaleY, scaleY) != 0);
+        boolean sizeChanged = backbuffer != null &&
+                (backbuffer.getWidth() != deviceWidth || backbuffer.getHeight() != deviceHeight);
+
+        if(backbuffer == null || densityChanged || sizeChanged) {
+            BufferedImage newBackbuffer = new BufferedImage(deviceWidth, deviceHeight, BufferedImage.TYPE_INT_RGB);
             Graphics2D graphics = newBackbuffer.createGraphics();
-            graphics.fillRect(0, 0, newBackbuffer.getWidth(), newBackbuffer.getHeight());
-            graphics.drawImage(backbuffer, 0, 0, null);
+            graphics.setColor(colorConfiguration.toAWTColor(TextColor.ANSI.DEFAULT, false, false));
+            graphics.fillRect(0, 0, deviceWidth, deviceHeight);
+            if(backbuffer != null && !densityChanged) {
+                graphics.drawImage(backbuffer, 0, 0, null);
+            }
             graphics.dispose();
             backbuffer = newBackbuffer;
 
             // Re-initialize the copy buffer, but we don't need to set any content
-            copybuffer = new BufferedImage(Math.max(getWidth(), 1) * 2, Math.max(getHeight(), 1) * 2, BufferedImage.TYPE_INT_RGB);
+            copybuffer = new BufferedImage(deviceWidth, deviceHeight, BufferedImage.TYPE_INT_RGB);
+            backbufferScaleX = scaleX;
+            backbufferScaleY = scaleY;
+            if(densityChanged) {
+                needFullRedraw = true;
+            }
+            return true;
         }
+        return false;
     }
 
     private void drawCharacter(
@@ -688,7 +767,7 @@ abstract class GraphicalTerminalImplementation implements IOSafeTerminal {
             Graphics2D graphics = backbuffer.createGraphics();
             Color backgroundColor = colorConfiguration.toAWTColor(TextColor.ANSI.DEFAULT, false, false);
             graphics.setColor(backgroundColor);
-            graphics.fillRect(0, 0, getWidth(), getHeight());
+            graphics.fillRect(0, 0, backbuffer.getWidth(), backbuffer.getHeight());
             graphics.dispose();
         }
     }
