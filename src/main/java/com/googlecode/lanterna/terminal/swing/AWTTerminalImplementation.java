@@ -25,6 +25,7 @@ import com.googlecode.lanterna.terminal.MouseCaptureMode;
 
 import java.awt.*;
 import java.awt.event.*;
+import java.awt.geom.AffineTransform;
 import java.util.Collections;
 
 /**
@@ -123,6 +124,12 @@ class AWTTerminalImplementation extends GraphicalTerminalImplementation {
     @Override
     protected int getWidth() {
         return component.getWidth();
+    }
+
+    @Override
+    AffineTransform getDeviceTransform() {
+        GraphicsConfiguration configuration = component.getGraphicsConfiguration();
+        return configuration == null ? new AffineTransform() : configuration.getDefaultTransform();
     }
 
     @Override
