@@ -109,13 +109,14 @@ public class GraphicalTerminalImplementationTest {
     public void scrollsUsingDevicePixelOffsets() throws Exception {
         TestScrollController scrollController = new TestScrollController();
         TestImplementation terminal = new TestImplementation(800, 480, 1.25, 1.25, scrollController, new TerminalSize(80, 24));
-        for(int column = 0; column < 80; column++) {
-            terminal.setCursorPosition(column, 0);
-            terminal.setBackgroundColor(new TextColor.RGB(255, 0, 0));
-            terminal.putCharacter(' ');
-            terminal.setCursorPosition(column, 1);
-            terminal.setBackgroundColor(new TextColor.RGB(0, 255, 0));
-            terminal.putCharacter(' ');
+        for(int row = 0; row < 24; row++) {
+            int color = row == 0 ? 0xffff0000 : row == 1 ? 0xff00ff00 : 0xff000000 | (row * 10);
+            for(int column = 0; column < 80; column++) {
+                terminal.setCursorPosition(column, row);
+                terminal.setBackgroundColor(new TextColor.RGB(
+                        (color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff));
+                terminal.putCharacter(' ');
+            }
         }
         terminal.setCursorPosition(0, 1);
         terminal.flush();
@@ -131,6 +132,8 @@ public class GraphicalTerminalImplementationTest {
         terminal.flush();
 
         assertEquals(0xffff0000, getBackBuffer(terminal).getRGB(50, 1));
+        // Reverse scrolling dirties rows 0 and 1; row 4 proves the device-pixel copy itself.
+        assertEquals(0xff000028, getBackBuffer(terminal).getRGB(50, 100));
     }
 
     @Test
